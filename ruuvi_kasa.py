@@ -161,19 +161,44 @@ def read_sensor():
 
 # ======================================================================= Kasa
 class Plug:
-    """Wrapper that re-logs-in to the TP-Link cloud when anything fails."""
+    """Finds the plug in TP-Link's Kasa *or* Tapo cloud and re-logs-in when anything fails.
+
+    TP-Link has been moving Kasa devices to the Tapo cloud, and some accounts can no longer
+    log in to the old Kasa cloud at all, so both are tried. The cloud that worked last time
+    is tried first.
+    """
 
     def __init__(self):
         self.device = None
+        self.cloud = None          # "kasa" or "tapo" once found
+        self.online = None         # TP-Link's own online flag for the plug
 
     async def _connect(self):
-        mgr = TPLinkDeviceManager(KASA_USER, KASA_PASS, include_tapo=False)
-        await mgr.async_init()
-        dev = await mgr.find_device(KASA_PLUG_NAME)
-        if dev is None:
-            names = [d.get_alias() for d in await mgr.get_devices()]
-            raise RuntimeError(f"Plug '{KASA_PLUG_NAME}' not found. Devices on account: {names}")
-        self.device = dev
+        mgr = TPLinkDeviceManager(include_tapo=True)   # no credentials: we log in per cloud below
+        apis = {"kasa": mgr._kasa_api, "tapo": mgr._tapo_api}
+        order = sorted(apis, key=lambda c: c != self.cloud)  # last good cloud first
+        names, errors = [], []
+        for cloud in order:
+            api = apis[cloud]
+            try:
+                res = api.login(KASA_USER, KASA_PASS) or {}
+                token = res.get("token")
+                if not token:
+                    raise RuntimeError("login returned no token")
+                devices = await mgr._get_cloud_devices(api, token, res.get("refreshToken"), cloud)
+            except Exception as e:
+                errors.append(f"{cloud}: {type(e).__name__}: {e}")
+                continue
+            for d in devices:
+                names.append(f"{d.get_alias()} ({cloud})")
+                if d.get_alias() == KASA_PLUG_NAME:
+                    if self.cloud != cloud:
+                        log.info("Found plug '%s' in the %s cloud", KASA_PLUG_NAME, cloud)
+                    self.device, self.cloud = d, cloud
+                    self.online = d.device_info.status == 1
+                    return
+        raise RuntimeError(f"Plug '{KASA_PLUG_NAME}' not found. Devices: {names or 'none'}. "
+                           f"Cloud errors: {errors or 'none'}")
 
     async def _call(self, fn):
         last = None
@@ -184,14 +209,18 @@ class Plug:
                 return await fn(self.device)
             except Exception as e:
                 last = e
-                log.warning("Kasa cloud call failed (attempt %d): %s", attempt, e)
+                log.warning("TP-Link cloud call failed (attempt %d): %s", attempt, e)
                 self.device = None
-        raise RuntimeError(f"Kasa cloud unreachable: {last}")
+        raise RuntimeError(f"TP-Link cloud unreachable: {last}")
 
     async def is_on(self):
         state = await self._call(lambda d: d.is_on())
         if state is None:
-            raise RuntimeError("Plug state unknown - plug may be offline in the Kasa cloud")
+            self.device = None  # look the plug up again next time (refreshes its online status)
+            if self.online is False:
+                raise RuntimeError(f"TP-Link reports '{KASA_PLUG_NAME}' OFFLINE - check its power "
+                                   f"and Wi-Fi at the site")
+            raise RuntimeError("Plug state unknown - plug may be offline")
         return state
 
     async def set(self, on: bool):
@@ -556,8 +585,13 @@ async def check_once():
     rd = read_sensor()
     print(f"Ruuvi {RUUVI_MAC}: {rd['temp_f']}°F, {rd['humidity']}% RH, battery {rd['battery_mv']} mV "
           f"(reading is {rd['age_s'] / 60:.1f} min old)")
-    on = await plug.is_on()
-    print(f"Plug '{KASA_PLUG_NAME}': {'ON' if on else 'OFF'}")
+    try:
+        on = await plug.is_on()
+    except Exception as e:
+        print(f"Plug '{KASA_PLUG_NAME}': ERROR - {e}")
+        return
+    print(f"Plug '{KASA_PLUG_NAME}': {'ON' if on else 'OFF'} (via {plug.cloud} cloud, "
+          f"TP-Link status {'online' if plug.online else 'OFFLINE'})")
     print(f"Rule ({MODE}): on at {ON_AT_F}°F, off at {OFF_AT_F}°F -> would be "
           f"{'ON' if desired_state(rd['temp_f'], on) else 'OFF'}")
 
