@@ -1,0 +1,5 @@
+ruuvi_kasa.env
+state.json
+state.json.tmp
+venv/
+__pycache__/

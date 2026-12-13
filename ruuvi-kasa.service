@@ -1,0 +1,16 @@
+[Unit]
+Description=Ruuvi -> Kasa temperature control (cloud)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/ruuvi-kasa
+EnvironmentFile=/home/pi/ruuvi-kasa/ruuvi_kasa.env
+ExecStart=/home/pi/ruuvi-kasa/venv/bin/python /home/pi/ruuvi-kasa/ruuvi_kasa.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

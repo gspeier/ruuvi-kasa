@@ -1,0 +1,4 @@
+requests
+aiohttp
+ruuvitag-sensor
+tplink-cloud-api
