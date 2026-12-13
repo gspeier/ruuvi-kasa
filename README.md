@@ -159,13 +159,14 @@ without that key. (The live `.env` on the Pi itself is still unencrypted, protec
    ```
 4. **Test a restore listing** (Restore step 3 below), so you know the key works before you need it.
 
-**Off-Pi copy (recommended)**: local backups die with the SD card. Install rclone, configure a
-remote as your normal user, and set it in `.env`. Only the encrypted file is uploaded.
+**Off-Pi copy (Google Drive)**: local backups die with the SD card. The upload uses **your** existing
+rclone setup (the user who owns `/opt/ruuvi-kasa`), so a Google Drive remote that already works for you
+works here too. Only the encrypted file is uploaded, and its size is checked after upload.
 ```
-sudo apt install rclone
-rclone config            # e.g. Google Drive, Dropbox, or Cloudflare R2 (S3-compatible)
-# .env:  BACKUP_RCLONE_REMOTE=gdrive:ruuvi-kasa-backups
+rclone listremotes                       # find your Google Drive remote's name, e.g. gdrive:
+# .env:  BACKUP_RCLONE_REMOTE='gdrive:ruuvi-kasa-backups'
 ```
+Old copies in Google Drive are not deleted automatically (each is a few KB).
 
 **Failures** send an ntfy push (if `NTFY_URL` is set). Local backups older than `BACKUP_KEEP_DAYS` (30) are deleted.
 
@@ -227,7 +228,7 @@ policy **Allow** → Emails → your address, login method One-time PIN. Overrid
 | BACKUP_AGE_RECIPIENT | blank | age public key; backups are off until set |
 | BACKUP_DIR | /var/backups/ruuvi-kasa | Where encrypted backups are written |
 | BACKUP_KEEP_DAYS | 30 | Local retention |
-| BACKUP_RCLONE_REMOTE | blank | Optional off-Pi copy, e.g. `gdrive:ruuvi-kasa-backups` |
+| BACKUP_RCLONE_REMOTE | blank | Off-Pi copy via your rclone remote, e.g. `gdrive:ruuvi-kasa-backups` |
 
 ## Appendix: new Ruuvi Cloud token (only if you have no existing one)
 ```

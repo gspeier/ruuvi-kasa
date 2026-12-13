@@ -106,11 +106,17 @@ find "$DEST" -maxdepth 1 -name 'ruuvi-kasa-*.tar.gz.age' -type f -mtime +"$KEEP"
   | sed 's/^/backup: pruned /'
 
 # Optional off-Pi copy (encrypted file only).
+# rclone runs as the admin user (the owner of /opt/ruuvi-kasa) with that user's own rclone config,
+# so token refreshes never rewrite their config as root. The file is streamed to it on stdin,
+# so the backup directory can stay root-only.
 if [[ -n "$REMOTE" ]]; then
   command -v rclone >/dev/null || die "BACKUP_RCLONE_REMOTE is set but rclone is not installed"
   OWNER=$(stat -c %U "$APP_DIR")
-  # Use the admin user's rclone config (set up with `rclone config` as that user).
-  CONF=$(sudo -u "$OWNER" rclone config file 2>/dev/null | tail -1)
-  rclone --config "$CONF" copy "$DEST/$NAME" "$REMOTE" || die "upload to $REMOTE failed"
-  echo "backup: uploaded to $REMOTE"
+  if [[ "$REMOTE" == *: ]]; then TARGET="$REMOTE$NAME"; else TARGET="${REMOTE%/}/$NAME"; fi
+  if [[ "$OWNER" == root ]]; then RUN=(); else RUN=(sudo -H -u "$OWNER"); fi
+  "${RUN[@]}" rclone rcat "$TARGET" < "$DEST/$NAME" || die "upload to $TARGET failed"
+  # Confirm it arrived with the right size.
+  REMOTE_SIZE=$("${RUN[@]}" rclone size --json "$TARGET" 2>/dev/null | grep -o '"bytes":[0-9]*' | cut -d: -f2)
+  [[ "$REMOTE_SIZE" == "$(stat -c %s "$DEST/$NAME")" ]] || die "uploaded file size mismatch at $TARGET"
+  echo "backup: uploaded to $TARGET"
 fi
