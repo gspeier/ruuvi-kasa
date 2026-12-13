@@ -13,12 +13,14 @@ with monitoring, alerting and a small status/override page.
                                     switch didn't take, plus "resolved" notices
     - Status page on 127.0.0.1   -> expose via Cloudflare Tunnel + Access
 
-Config comes from environment variables (see ruuvi_kasa.env).
+All configuration lives in a .env file next to this script (copy .env.example).
+Real environment variables, if set, take precedence. Use --env PATH for another file.
 
 Usage:
   python3 ruuvi_kasa.py              # run forever
   python3 ruuvi_kasa.py --check      # print temp + plug state once, change nothing
   python3 ruuvi_kasa.py --test-alert # send a test push notification and heartbeat
+  python3 ruuvi_kasa.py --env /path/to/other.env
 """
 
 import asyncio
@@ -37,6 +39,35 @@ from ruuvitag_sensor.decoder import get_decoder
 from tplinkcloud import TPLinkDeviceManager
 
 # ======================================================================= config
+def load_dotenv(path):
+    """Minimal .env reader: KEY=VALUE lines, # comments, optional quotes. No dependency."""
+    if not os.path.exists(path):
+        sys.exit(f"Config file not found: {path}  (copy .env.example to .env and fill it in)")
+    values = {}
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:]
+            if "=" not in line:
+                sys.exit(f"{path} line {n}: expected KEY=VALUE")
+            key, val = (x.strip() for x in line.split("=", 1))
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                val = val[1:-1]
+            else:
+                val = val.split(" #", 1)[0].strip()  # allow trailing comments on unquoted values
+            values[key] = val  # later lines win within the file
+    for key, val in values.items():
+        os.environ.setdefault(key, val)  # real environment variables still win
+
+
+_ENV_PATH = (sys.argv[sys.argv.index("--env") + 1] if "--env" in sys.argv
+             else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+load_dotenv(_ENV_PATH)
+
+
 def env(name, default=None, cast=str):
     val = os.environ.get(name, default)
     if val is None:
@@ -53,8 +84,8 @@ KASA_PASS       = env("KASA_PASS")
 KASA_PLUG_NAME  = env("KASA_PLUG_NAME")
 
 MODE            = env("MODE", "heat").lower()
-ON_AT_F         = env("ON_AT_F", "40", float)
-OFF_AT_F        = env("OFF_AT_F", "45", float)
+ON_AT_F         = env("ON_AT_F", "33", float)
+OFF_AT_F        = env("OFF_AT_F", "50", float)
 POLL_SECONDS    = env("POLL_SECONDS", "120", int)
 STALE_MINUTES   = env("STALE_MINUTES", "15", int)
 FAILSAFE        = env("FAILSAFE", "on").lower()
@@ -72,7 +103,8 @@ REALERT_HOURS   = env("REALERT_HOURS", "6", float)    # repeat an unresolved ale
 
 STATUS_PORT     = env("STATUS_PORT", "8088", int)     # 0 disables the status page
 STATUS_BIND     = env("STATUS_BIND", "127.0.0.1")
-STATE_FILE      = env("STATE_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json"))
+STATE_FILE      = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               env("STATE_FILE", "state.json"))  # relative = next to the script
 MAX_OVERRIDE_H  = env("MAX_OVERRIDE_HOURS", "72", float)
 
 RUUVI_URL = "https://network.ruuvi.com/get"
@@ -294,6 +326,8 @@ def validate_config():
         problems.append("In cool mode ON_AT_F must be higher than OFF_AT_F")
     if POLL_SECONDS < 30:
         problems.append("POLL_SECONDS should be at least 30 (cloud rate limits)")
+    if ALERT_LOW_F is not None and MODE == "heat" and ALERT_LOW_F >= ON_AT_F:
+        problems.append("ALERT_LOW_F should be below ON_AT_F, or it alerts before the heat tape turns on")
     if STALE_MINUTES * 60 <= POLL_SECONDS:
         problems.append("STALE_MINUTES must be longer than POLL_SECONDS")
     if problems:

@@ -39,7 +39,7 @@ expiry. Overrides survive restarts.
 cd ~ && git clone https://github.com/gspeier/ruuvi-kasa.git && cd ruuvi-kasa
 python3 -m venv venv
 venv/bin/pip install -r requirements.txt
-cp ruuvi_kasa.env.example ruuvi_kasa.env && chmod 600 ruuvi_kasa.env
+cp .env.example .env && chmod 600 .env
 ```
 
 ## 3. Get a Ruuvi Cloud API token
@@ -49,15 +49,17 @@ curl -X POST https://network.ruuvi.com/register \
 # a 4-character code arrives by email, then:
 curl "https://network.ruuvi.com/verify?token=CODE&email=YOUR_RUUVI_EMAIL"
 ```
-Put `data.accessToken` into `RUUVI_TOKEN`. A token is removed after about 180 days without use;
+Put `data.accessToken` into `RUUVI_TOKEN` in `.env`. A token is removed after about 180 days without use;
 the script's polling keeps it in use.
 
 ## 4. Configure and dry-run (changes nothing)
+All settings (device name, temperatures, alerts, timing) live in `.env`. The script reads it
+directly. Restart the service after editing it.
 ```
-nano ruuvi_kasa.env
-set -a; . ./ruuvi_kasa.env; set +a
+nano .env
 venv/bin/python ruuvi_kasa.py --check
 ```
+Bad combinations (e.g. a low alert above the turn-on temperature) are rejected at startup with a clear message.
 If the plug isn't found, the error lists every device name on the account.
 
 ## 5. Set up alerts (about 5 minutes, free)
@@ -66,14 +68,14 @@ If the plug isn't found, the error lists every device name on the account.
   Anyone who knows the topic can read it, so keep it random. For a reserved/private topic, use an ntfy
   account and `NTFY_TOKEN`.
 - **Dead-man's switch (Healthchecks.io):** create a check with *Period* = 5 min and *Grace* = 10 min,
-  and paste its ping URL into `HEALTHCHECK_URL`. Add email/SMS/app notifications in Healthchecks.
+  and paste its ping URL into `HEALTHCHECK_URL` in `.env`. Add email/SMS/app notifications in Healthchecks.
 - Test both:
   ```
   venv/bin/python ruuvi_kasa.py --test-alert
   ```
 
 ## 6. Run as a service
-Edit `User=` and the paths in `ruuvi-kasa.service` if your user isn't `pi`.
+Edit `User=` and the paths in `ruuvi-kasa.service` if your user isn't `pi`. After changing `.env`: `sudo systemctl restart ruuvi-kasa`.
 ```
 sudo cp ruuvi-kasa.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -111,16 +113,16 @@ Then in the Cloudflare dashboard go to **Zero Trust → Access → Applications 
 Open `https://pump.YOURDOMAIN.com` on your phone and add it to your home screen.
 Override events record who pressed the button (from the Access login).
 
-## Settings
+## Settings (all in `.env`)
 | Setting | Default | Meaning |
 |---|---|---|
 | MODE | heat | `heat`: on when cold. `cool`: on when warm |
-| ON_AT_F / OFF_AT_F | 40 / 45 | The gap stops rapid cycling |
+| ON_AT_F / OFF_AT_F | 33 / 50 | Heat tape on at or below / off at or above |
 | FAILSAFE | on | With no fresh data: `off`, `on`, or `hold` the current state |
 | STALE_MINUTES | 15 | A reading older than this counts as no data |
 | POLL_SECONDS | 120 | Check interval |
 | MIN_SWITCH_SECONDS | 300 | Minimum time between automatic switches |
-| ALERT_LOW_F / ALERT_HIGH_F | 35 / blank | Push-alert thresholds |
+| ALERT_LOW_F / ALERT_HIGH_F | 31 / 60 | Urgent push: tape not keeping up / stuck on |
 | KASA_FAIL_LOOPS | 3 | Consecutive Kasa failures before alerting |
 | REALERT_HOURS | 6 | Repeat interval for unresolved alerts |
 
