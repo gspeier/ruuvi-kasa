@@ -1,7 +1,7 @@
 # ruuvi-kasa
 
 Freeze protection for a sump-pump discharge line: turns heat tape on a remote Kasa plug ("Waterpump")
-on and off based on a remote RuuviTag's temperature,
+on and off based on a RuuviTag inside the backflow valve's insulation,
 using only cloud APIs. Nothing at the remote site needs to change.
 
 ```
@@ -120,7 +120,7 @@ Override events record who pressed the button (from the Access login).
 | STALE_MINUTES | 15 | A reading older than this counts as no data |
 | POLL_SECONDS | 120 | Check interval |
 | MIN_SWITCH_SECONDS | 300 | Minimum time between automatic switches |
-| ALERT_LOW_F / ALERT_HIGH_F | blank / blank | Push-alert thresholds |
+| ALERT_LOW_F / ALERT_HIGH_F | 35 / blank | Push-alert thresholds |
 | KASA_FAIL_LOOPS | 3 | Consecutive Kasa failures before alerting |
 | REALERT_HOURS | 6 | Repeat interval for unresolved alerts |
 
