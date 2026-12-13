@@ -4,8 +4,8 @@
 #   sudo bash /opt/ruuvi-kasa/install.sh
 #
 # Safe to re-run: use it again after every `git pull` to update.
-# Touches only: /opt/ruuvi-kasa, /var/lib/ruuvi-kasa, the 'ruuvi-kasa' system user,
-# and /etc/systemd/system/ruuvi-kasa.service. Nothing else on the Pi is changed.
+# Touches only: /opt/ruuvi-kasa, /var/lib/ruuvi-kasa, /var/backups/ruuvi-kasa, the 'ruuvi-kasa'
+# system user, the ruuvi-kasa systemd units, and installs the 'age' package if missing.
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +28,15 @@ if id "$SVC_USER" >/dev/null 2>&1; then
 else
   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
   echo "created (no login, no home directory)"
+fi
+
+say "Encryption tool for backups (age)"
+if command -v age >/dev/null; then
+  echo "installed"
+elif command -v apt-get >/dev/null; then
+  apt-get install -y -qq age >/dev/null && echo "installed age"
+else
+  echo "WARNING: install 'age' manually to enable backups"
 fi
 
 say "Python environment in $APP_DIR/venv (isolated from system Python and your existing Ruuvi setup)"
@@ -66,6 +75,19 @@ install -m 644 "$APP_DIR/ruuvi-kasa.service" "/etc/systemd/system/$SVC_NAME.serv
 systemctl daemon-reload
 systemctl enable "$SVC_NAME" >/dev/null 2>&1
 echo "installed and enabled (starts on boot)"
+
+say "Nightly encrypted backup"
+install -d -m 700 /var/backups/ruuvi-kasa
+install -m 644 "$APP_DIR/ruuvi-kasa-backup.service" /etc/systemd/system/ruuvi-kasa-backup.service
+install -m 644 "$APP_DIR/ruuvi-kasa-backup.timer"   /etc/systemd/system/ruuvi-kasa-backup.timer
+systemctl daemon-reload
+if grep -qE "^BACKUP_AGE_RECIPIENT='?age1" "$APP_DIR/.env"; then
+  systemctl enable --now ruuvi-kasa-backup.timer >/dev/null 2>&1
+  echo "enabled: nightly at ~3:17 AM -> /var/backups/ruuvi-kasa  (run now: sudo bash $APP_DIR/backup.sh)"
+else
+  systemctl disable --now ruuvi-kasa-backup.timer >/dev/null 2>&1 || true
+  echo "not enabled yet: set BACKUP_AGE_RECIPIENT in .env (README: Backups), then re-run install.sh"
+fi
 
 if grep -qE "^RUUVI_TOKEN='?paste-token-here'?" "$APP_DIR/.env"; then
   say "Not starting yet: .env still has placeholder values"

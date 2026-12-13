@@ -33,6 +33,7 @@ state, health, recent events, and **Force ON / Force OFF / Auto** buttons that e
 | `/opt/ruuvi-kasa/` | Code (git checkout) + `venv/` | you; read-only to the service |
 | `/opt/ruuvi-kasa/.env` | **All configuration** | you (edit without sudo), service can read, mode 640 |
 | `/var/lib/ruuvi-kasa/` | Saved manual overrides | service account |
+| `/var/backups/ruuvi-kasa/` | Encrypted nightly backups | root, mode 700 |
 | `/etc/systemd/system/ruuvi-kasa.service` | Service unit | root |
 
 It runs as a dedicated `ruuvi-kasa` system account with no login. It has its own Python environment
@@ -124,8 +125,68 @@ set `STATUS_PORT` in `.env`.
 | Logs | `journalctl -u ruuvi-kasa -f` (or `--since "1 hour ago"`) |
 | Update to latest code | `cd /opt/ruuvi-kasa && git pull && sudo bash install.sh` |
 | Stop / disable | `sudo systemctl stop ruuvi-kasa` / `sudo systemctl disable ruuvi-kasa` |
+| Back up now | `sudo bash /opt/ruuvi-kasa/backup.sh` |
+| Backup history | `journalctl -u ruuvi-kasa-backup --since "7 days ago"` |
 
 `install.sh` is safe to re-run: it never overwrites `.env`, updates dependencies, and restarts the service.
+
+## Backups (encrypted)
+Every night at about 3:17 AM, `backup.sh` saves an encrypted copy of everything you can't rebuild from git:
+`.env` (all settings and secrets), saved overrides, the systemd units, Cloudflare tunnel config (if any),
+and the exact code commit plus any local code edits.
+
+It uses [age](https://age-encryption.org) with a **public key**. The Pi can create backups but **cannot
+read them**. Only your private key, kept off the Pi, can decrypt. A copied or leaked backup file is unreadable
+without that key. (The live `.env` on the Pi itself is still unencrypted, protected by file permissions.)
+
+**One-time setup**
+1. Create a key pair. Do this on the Pi, then move the private key off it:
+   ```
+   age-keygen
+   ```
+   It prints two lines:
+   - `# public key: age1...`: goes in `.env`
+   - `AGE-SECRET-KEY-1...`: **save this in your password manager now. Without it, backups can't be restored.**
+     It isn't saved anywhere on the Pi unless you redirect it to a file.
+2. Add the public key to `.env`:
+   ```
+   BACKUP_AGE_RECIPIENT=age1...
+   ```
+3. Enable the timer and run a first backup:
+   ```
+   sudo bash /opt/ruuvi-kasa/install.sh
+   sudo bash /opt/ruuvi-kasa/backup.sh
+   ```
+4. **Test a restore listing** (Restore step 3 below), so you know the key works before you need it.
+
+**Off-Pi copy (recommended)**: local backups die with the SD card. Install rclone, configure a
+remote as your normal user, and set it in `.env`. Only the encrypted file is uploaded.
+```
+sudo apt install rclone
+rclone config            # e.g. Google Drive, Dropbox, or Cloudflare R2 (S3-compatible)
+# .env:  BACKUP_RCLONE_REMOTE=gdrive:ruuvi-kasa-backups
+```
+
+**Failures** send an ntfy push (if `NTFY_URL` is set). Local backups older than `BACKUP_KEEP_DAYS` (30) are deleted.
+
+**Restore**
+1. On a new Pi: give it GitHub access, clone the repo, and run `install.sh` (steps 2–3 above).
+2. Copy a backup file to the Pi, and put your private key in a file only for the restore:
+   ```
+   nano /tmp/key.txt          # paste the AGE-SECRET-KEY-1... line
+   ```
+3. Look inside without changing anything:
+   ```
+   bash /opt/ruuvi-kasa/restore.sh ruuvi-kasa-pi001-YYYYMMDD-HHMMSS.tar.gz.age /tmp/key.txt
+   ```
+4. Restore, then remove the key:
+   ```
+   sudo bash /opt/ruuvi-kasa/restore.sh ruuvi-kasa-pi001-YYYYMMDD-HHMMSS.tar.gz.age /tmp/key.txt --apply
+   shred -u /tmp/key.txt
+   sudo systemctl start ruuvi-kasa
+   ```
+   Existing files are kept as `*.pre-restore`. The code is put at the backed-up commit (detached).
+   Run `cd /opt/ruuvi-kasa && git checkout main && git pull && sudo bash install.sh` to move back to the latest code.
 
 ## 8. Status page on your domain (Cloudflare Tunnel + Access), optional
 The page listens on 127.0.0.1 only. Cloudflare Tunnel publishes it without opening router ports,
@@ -163,6 +224,10 @@ policy **Allow** → Emails → your address, login method One-time PIN. Overrid
 | REALERT_HOURS | 6 | Repeat interval for unresolved alerts |
 | STATUS_PORT | 8088 | Status page port (0 disables it) |
 | STATE_FILE | /var/lib/ruuvi-kasa/state.json | Saved manual overrides |
+| BACKUP_AGE_RECIPIENT | blank | age public key; backups are off until set |
+| BACKUP_DIR | /var/backups/ruuvi-kasa | Where encrypted backups are written |
+| BACKUP_KEEP_DAYS | 30 | Local retention |
+| BACKUP_RCLONE_REMOTE | blank | Optional off-Pi copy, e.g. `gdrive:ruuvi-kasa-backups` |
 
 ## Appendix: new Ruuvi Cloud token (only if you have no existing one)
 ```

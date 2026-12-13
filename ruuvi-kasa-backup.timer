@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly encrypted backup of ruuvi-kasa
+
+[Timer]
+OnCalendar=*-*-* 03:17:00
+RandomizedDelaySec=10min
+# Run at next boot if the Pi was off at the scheduled time
+Persistent=true
+
+[Install]
+WantedBy=timers.target
