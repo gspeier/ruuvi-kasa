@@ -1,16 +1,35 @@
 [Unit]
-Description=Ruuvi -> Kasa temperature control (cloud)
+Description=Ruuvi -> Kasa heat-tape control (cloud)
 Wants=network-online.target
 After=network-online.target
+# Never give up restarting (freeze protection)
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/home/pi/ruuvi-kasa
-# Configuration is read from /home/pi/ruuvi-kasa/.env by the script itself
-ExecStart=/home/pi/ruuvi-kasa/venv/bin/python /home/pi/ruuvi-kasa/ruuvi_kasa.py
+User=ruuvi-kasa
+Group=ruuvi-kasa
+WorkingDirectory=/opt/ruuvi-kasa
+# Configuration is read from /opt/ruuvi-kasa/.env by the script itself
+ExecStart=/opt/ruuvi-kasa/venv/bin/python /opt/ruuvi-kasa/ruuvi_kasa.py
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# Creates /var/lib/ruuvi-kasa owned by the service user (manual overrides are saved here)
+StateDirectory=ruuvi-kasa
 Restart=always
 RestartSec=30
+
+# Hardening: the service can read /opt/ruuvi-kasa and write only /var/lib/ruuvi-kasa
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target
