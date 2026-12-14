@@ -160,33 +160,80 @@ def read_sensor():
 
 
 # ======================================================================= Kasa
+def _terminal_id():
+    """A stable device ID for TP-Link logins.
+
+    The TP-Link library otherwise invents a random device ID per login, so every login looks
+    like a brand-new phone and TP-Link emails a "new login" alert. Derived from this machine's
+    ID and the account, so it never changes and needs no file.
+    """
+    import uuid
+    try:
+        with open("/etc/machine-id") as f:
+            machine = f.read().strip()
+    except OSError:
+        machine = os.uname().nodename
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"ruuvi-kasa.{machine}.{KASA_USER.lower()}"))
+
+
 class Plug:
-    """Finds the plug in TP-Link's Kasa *or* Tapo cloud and re-logs-in when anything fails.
+    """Finds the plug in TP-Link's Kasa *or* Tapo cloud.
 
     TP-Link has been moving Kasa devices to the Tapo cloud, and some accounts can no longer
-    log in to the old Kasa cloud at all, so both are tried. The cloud that worked last time
-    is tried first.
+    log in to the old Kasa cloud at all, so both are tried; the cloud that worked last time
+    is tried first. Logins are reused: a fresh login happens only when there is no session
+    yet or TP-Link rejects the current one, always with the same stable device ID.
     """
 
     def __init__(self):
         self.device = None
         self.cloud = None          # "kasa" or "tapo" once found
         self.online = None         # TP-Link's own online flag for the plug
+        self.term_id = _terminal_id()
+        self._mgr = None
+        self._sessions = {}        # cloud -> (token, refresh_token)
+        self.logins = 0            # count of real logins (for logs/tests)
+
+    def _manager(self):
+        if self._mgr is None:
+            # No credentials here: we log in per cloud ourselves, with the stable device ID.
+            self._mgr = TPLinkDeviceManager(include_tapo=True, term_id=self.term_id)
+        return self._mgr
+
+    def _login(self, cloud, api):
+        self.logins += 1
+        log.info("Logging in to TP-Link %s cloud (device id %s...)", cloud, self.term_id[:8])
+        res = api.login(KASA_USER, KASA_PASS) or {}
+        token = res.get("token")
+        if not token:
+            raise RuntimeError("login returned no token")
+        self._sessions[cloud] = (token, res.get("refreshToken"))
+
+    async def _devices(self, cloud, api):
+        """Device list for one cloud, reusing the session; one fresh login if it looks rejected."""
+        mgr = self._manager()
+        if cloud in self._sessions:
+            token, refresh = self._sessions[cloud]
+            devices = await mgr._get_cloud_devices(api, token, refresh, cloud)
+            if devices:
+                return devices
+            # The library returns [] for any error, including an expired session: log in once.
+            self._sessions.pop(cloud, None)
+        self._login(cloud, api)
+        token, refresh = self._sessions[cloud]
+        return await mgr._get_cloud_devices(api, token, refresh, cloud)
 
     async def _connect(self):
-        mgr = TPLinkDeviceManager(include_tapo=True)   # no credentials: we log in per cloud below
+        mgr = self._manager()
         apis = {"kasa": mgr._kasa_api, "tapo": mgr._tapo_api}
-        order = sorted(apis, key=lambda c: c != self.cloud)  # last good cloud first
+        # Last good cloud first; otherwise Tapo, where TP-Link is moving Kasa devices.
+        order = sorted(apis, key=lambda c: (c != self.cloud, c != "tapo"))
         names, errors = [], []
         for cloud in order:
-            api = apis[cloud]
             try:
-                res = api.login(KASA_USER, KASA_PASS) or {}
-                token = res.get("token")
-                if not token:
-                    raise RuntimeError("login returned no token")
-                devices = await mgr._get_cloud_devices(api, token, res.get("refreshToken"), cloud)
+                devices = await self._devices(cloud, apis[cloud])
             except Exception as e:
+                self._sessions.pop(cloud, None)
                 errors.append(f"{cloud}: {type(e).__name__}: {e}")
                 continue
             for d in devices:
