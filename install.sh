@@ -49,7 +49,31 @@ echo "dependencies OK"
 
 say "Configuration $APP_DIR/.env"
 if [[ -f "$APP_DIR/.env" ]]; then
-  echo "exists - left unchanged"
+  # Your values are never changed. Settings added in newer versions are appended with their
+  # defaults (and explanatory comments), so every setting is visible in .env.
+  python3 - "$APP_DIR/.env.example" "$APP_DIR/.env" <<'PY'
+import re, sys, datetime
+example, env = sys.argv[1], sys.argv[2]
+key_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+have = {m.group(1) for line in open(env) if (m := key_re.match(line))}
+blocks, comments = [], []
+for line in open(example):
+    if line.strip().startswith("#"):
+        comments.append(line)
+    elif (m := key_re.match(line)):
+        if m.group(1) not in have:
+            blocks.append("".join(c for c in comments if not c.lstrip().startswith("# ----")) + line)
+        comments = []
+    else:
+        comments = []
+if blocks:
+    with open(env, "a") as f:
+        f.write(f"\n# ---- Added by install.sh {datetime.date.today()} (new settings, defaults shown)\n")
+        f.write("\n".join(b.rstrip("\n") for b in blocks) + "\n")
+    print(f"exists - added {len(blocks)} new setting(s) with defaults; your values unchanged")
+else:
+    print("exists - all settings present, left unchanged")
+PY
 else
   cp "$APP_DIR/.env.example" "$APP_DIR/.env"
   echo "created from .env.example - you need to fill it in"
@@ -80,10 +104,20 @@ say "Nightly encrypted backup"
 install -d -m 700 /var/backups/ruuvi-kasa
 install -m 644 "$APP_DIR/ruuvi-kasa-backup.service" /etc/systemd/system/ruuvi-kasa-backup.service
 install -m 644 "$APP_DIR/ruuvi-kasa-backup.timer"   /etc/systemd/system/ruuvi-kasa-backup.timer
+# Backup time comes from BACKUP_TIME in .env (read as text, never executed).
+BTIME=$(grep -E "^[[:space:]]*BACKUP_TIME=" "$APP_DIR/.env" | tail -1 | cut -d= -f2- | tr -d "'\" " | cut -d'#' -f1)
+BTIME=${BTIME:-03:17}
+if [[ "$BTIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+  mkdir -p /etc/systemd/system/ruuvi-kasa-backup.timer.d
+  printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s:00\n' "$BTIME" \
+    > /etc/systemd/system/ruuvi-kasa-backup.timer.d/schedule.conf
+else
+  die "BACKUP_TIME in .env must be HH:MM (24 h), got '$BTIME'"
+fi
 systemctl daemon-reload
 if grep -qE "^BACKUP_AGE_RECIPIENT='?age1" "$APP_DIR/.env"; then
   systemctl enable --now ruuvi-kasa-backup.timer >/dev/null 2>&1
-  echo "enabled: nightly at ~3:17 AM -> /var/backups/ruuvi-kasa  (run now: sudo bash $APP_DIR/backup.sh)"
+  echo "enabled: daily at $BTIME (+ up to 10 min) -> /var/backups/ruuvi-kasa  (run now: sudo bash $APP_DIR/backup.sh)"
 else
   systemctl disable --now ruuvi-kasa-backup.timer >/dev/null 2>&1 || true
   echo "not enabled yet: set BACKUP_AGE_RECIPIENT in .env (README: Backups), then re-run install.sh"
