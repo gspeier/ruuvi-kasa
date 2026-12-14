@@ -120,7 +120,8 @@ set `STATUS_PORT` in `.env`.
 
 | Task | Command |
 |---|---|
-| Change a setting | `nano /opt/ruuvi-kasa/.env && sudo systemctl restart ruuvi-kasa` |
+| See every setting in effect | `sudo -u ruuvi-kasa /opt/ruuvi-kasa/venv/bin/python /opt/ruuvi-kasa/ruuvi_kasa.py --show-config` |
+| Change a setting | `nano /opt/ruuvi-kasa/.env && sudo systemctl restart ruuvi-kasa` (for `BACKUP_TIME`: `sudo bash install.sh`) |
 | Status | `systemctl status ruuvi-kasa` |
 | Logs | `journalctl -u ruuvi-kasa -f` (or `--since "1 hour ago"`) |
 | Update to latest code | `cd /opt/ruuvi-kasa && git pull && sudo bash install.sh` |
@@ -128,10 +129,12 @@ set `STATUS_PORT` in `.env`.
 | Back up now | `sudo bash /opt/ruuvi-kasa/backup.sh` |
 | Backup history | `journalctl -u ruuvi-kasa-backup --since "7 days ago"` |
 
-`install.sh` is safe to re-run: it never overwrites `.env`, updates dependencies, and restarts the service.
+`install.sh` is safe to re-run: it never changes your values in `.env`. When an update adds new settings,
+it appends them to `.env` with their defaults and comments, so **every setting is always listed in `.env`**.
+It also updates dependencies and restarts the service.
 
 ## Backups (encrypted)
-Every night at about 3:17 AM, `backup.sh` saves an encrypted copy of everything you can't rebuild from git:
+Every day at `BACKUP_TIME` (default 3:17 AM), `backup.sh` saves an encrypted copy of everything you can't rebuild from git:
 `.env` (all settings and secrets), saved overrides, the systemd units, Cloudflare tunnel config (if any),
 and the exact code commit plus any local code edits.
 
@@ -211,6 +214,9 @@ Then in the Cloudflare dashboard go to **Zero Trust → Access → Applications 
 policy **Allow** → Emails → your address, login method One-time PIN. Override events record who pressed the button.
 
 ## Settings reference (all in `.env`)
+Every setting lives in `/opt/ruuvi-kasa/.env`; nothing is configured anywhere else. `--show-config`
+lists each one, its value, and whether it comes from `.env` or a built-in default.
+
 | Setting | Default | Meaning |
 |---|---|---|
 | KASA_PLUG_NAME | Waterpump | Exact name in the Kasa app |
@@ -220,12 +226,15 @@ policy **Allow** → Emails → your address, login method One-time PIN. Overrid
 | STALE_MINUTES | 15 | A reading older than this counts as no data |
 | POLL_SECONDS | 120 | Check interval |
 | MIN_SWITCH_SECONDS | 300 | Minimum time between automatic switches |
-| ALERT_LOW_F / ALERT_HIGH_F | 31 / 60 | Urgent push: tape not keeping up / stuck on |
+| ALERT_LOW_F / ALERT_HIGH_F | 31 / 60 | Urgent push: tape not keeping up / stuck on (blank = off) |
+| ALERT_CLEAR_MARGIN_F | 1 | Degrees past a limit before the "Resolved" push |
+| BATTERY_LOW_MV | 2500 | RuuviTag battery alert threshold (0 = off) |
 | KASA_FAIL_LOOPS | 3 | Consecutive Kasa failures before alerting |
 | REALERT_HOURS | 6 | Repeat interval for unresolved alerts |
 | STATUS_PORT | 8088 | Status page port (0 disables it) |
 | STATE_FILE | /var/lib/ruuvi-kasa/state.json | Saved manual overrides |
 | BACKUP_AGE_RECIPIENT | blank | age public key; backups are off until set |
+| BACKUP_TIME | 03:17 | Daily backup time, HH:MM (apply with `sudo bash install.sh`) |
 | BACKUP_DIR | /var/backups/ruuvi-kasa | Where encrypted backups are written |
 | BACKUP_KEEP_DAYS | 30 | Local retention |
 | BACKUP_RCLONE_REMOTE | blank | Off-Pi copy via your rclone remote, e.g. `gdrive:ruuvi-kasa-backups` |
