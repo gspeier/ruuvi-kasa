@@ -20,6 +20,7 @@ Usage:
   python3 ruuvi_kasa.py              # run forever
   python3 ruuvi_kasa.py --check      # print temp + plug state once, change nothing
   python3 ruuvi_kasa.py --test-alert # send a test push notification and heartbeat
+  python3 ruuvi_kasa.py --show-config # list every setting in effect (secrets masked)
   python3 ruuvi_kasa.py --env /path/to/other.env
 """
 
@@ -68,7 +69,11 @@ _ENV_PATH = (sys.argv[sys.argv.index("--env") + 1] if "--env" in sys.argv
 load_dotenv(_ENV_PATH)
 
 
+_DEFAULTS = {}  # setting -> built-in default, recorded as settings load (for --show-config)
+
+
 def env(name, default=None, cast=str):
+    _DEFAULTS[name] = default
     val = os.environ.get(name, default)
     if val is None:
         sys.exit(f"Missing required setting: {name}")
@@ -96,15 +101,17 @@ VERIFY_SECONDS  = env("VERIFY_SECONDS", "10", int)    # wait before confirming a
 HC_URL          = env("HEALTHCHECK_URL", "")          # https://hc-ping.com/<uuid>
 NTFY_URL        = env("NTFY_URL", "")                 # https://ntfy.sh/<secret-topic>
 NTFY_TOKEN      = env("NTFY_TOKEN", "")               # only if your ntfy topic needs auth
-ALERT_LOW_F     = env("ALERT_LOW_F", "", float)       # push alert below this
-ALERT_HIGH_F    = env("ALERT_HIGH_F", "", float)      # push alert above this
+ALERT_LOW_F     = env("ALERT_LOW_F", "31", float)     # push alert below this (blank = off)
+ALERT_HIGH_F    = env("ALERT_HIGH_F", "60", float)    # push alert above this (blank = off)
+ALERT_CLEAR_F   = env("ALERT_CLEAR_MARGIN_F", "1", float)  # must recover this far before "Resolved"
+BATTERY_LOW_MV  = env("BATTERY_LOW_MV", "2500", int)  # RuuviTag low-battery alert
 KASA_FAIL_LOOPS = env("KASA_FAIL_LOOPS", "3", int)    # consecutive failures before alerting
 REALERT_HOURS   = env("REALERT_HOURS", "6", float)    # repeat an unresolved alert this often
 
 STATUS_PORT     = env("STATUS_PORT", "8088", int)     # 0 disables the status page
 STATUS_BIND     = env("STATUS_BIND", "127.0.0.1")
 STATE_FILE      = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               env("STATE_FILE", "state.json"))  # relative = next to the script
+                               env("STATE_FILE", "/var/lib/ruuvi-kasa/state.json"))  # relative = next to script
 MAX_OVERRIDE_H  = env("MAX_OVERRIDE_HOURS", "72", float)
 
 RUUVI_URL = "https://network.ruuvi.com/get"
@@ -335,7 +342,7 @@ class State:
         self.last_error = None
         self.override = {"mode": "auto", "until": None}
         self.events = collections.deque(maxlen=50)
-        self.history = collections.deque(maxlen=720)  # 24h at 2-min polls
+        self.history = collections.deque(maxlen=max(1, 86400 // POLL_SECONDS))  # 24 h of readings
         self._load()
 
     def _load(self):
@@ -404,6 +411,8 @@ def validate_config():
         problems.append("POLL_SECONDS should be at least 30 (cloud rate limits)")
     if ALERT_LOW_F is not None and MODE == "heat" and ALERT_LOW_F >= ON_AT_F:
         problems.append("ALERT_LOW_F should be below ON_AT_F, or it alerts before the heat tape turns on")
+    if ALERT_CLEAR_F is None or ALERT_CLEAR_F < 0:
+        problems.append("ALERT_CLEAR_MARGIN_F must be 0 or more")
     if STALE_MINUTES * 60 <= POLL_SECONDS:
         problems.append("STALE_MINUTES must be longer than POLL_SECONDS")
     if problems:
@@ -445,14 +454,14 @@ async def control_loop(plug: Plug, st: State, alerts: Alerter, wait=asyncio.slee
                 if ALERT_LOW_F is not None and t < ALERT_LOW_F:
                     alerts.raise_("low", "Temperature LOW", f"{t}F (alert below {ALERT_LOW_F}F)",
                                   "urgent", "cold_face")
-                elif ALERT_LOW_F is not None and t >= ALERT_LOW_F + 1:
+                elif ALERT_LOW_F is not None and t >= ALERT_LOW_F + ALERT_CLEAR_F:
                     alerts.clear("low", f"Temperature back up: {t}F")
                 if ALERT_HIGH_F is not None and t > ALERT_HIGH_F:
                     alerts.raise_("high", "Temperature HIGH", f"{t}F (alert above {ALERT_HIGH_F}F)",
                                   "urgent", "hot_face")
-                elif ALERT_HIGH_F is not None and t <= ALERT_HIGH_F - 1:
+                elif ALERT_HIGH_F is not None and t <= ALERT_HIGH_F - ALERT_CLEAR_F:
                     alerts.clear("high", f"Temperature back down: {t}F")
-                if rd.get("battery_mv") and rd["battery_mv"] < 2500:
+                if BATTERY_LOW_MV and rd.get("battery_mv") and rd["battery_mv"] < BATTERY_LOW_MV:
                     alerts.raise_("battery", "RuuviTag battery low",
                                   f"{rd['battery_mv']} mV - replace the CR2477 soon", "default", "battery")
 
@@ -627,6 +636,50 @@ def make_app(st: State, wake: asyncio.Event):
 
 
 # ======================================================================= main
+SECRET_KEYS = {"RUUVI_TOKEN", "KASA_PASS", "NTFY_TOKEN", "HEALTHCHECK_URL", "NTFY_URL"}
+
+
+def show_config():
+    """Print every setting in effect, and where it came from. Secrets are masked."""
+    example = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env.example")
+    keys, example_vals = [], {}
+    with open(example) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = (x.strip() for x in line.split("=", 1))
+                keys.append(k)
+                example_vals[k] = v.strip("'\"")
+    in_file = set()
+    with open(_ENV_PATH) as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:]
+            if line and not line.startswith("#") and "=" in line:
+                in_file.add(line.split("=", 1)[0].strip())
+    print(f"Settings in effect (from {_ENV_PATH}):\n")
+    missing = []
+    for k in keys:
+        if k in os.environ:
+            v = os.environ[k]
+        else:  # not set: what the code actually uses (backup.sh settings: the template default)
+            v = _DEFAULTS.get(k, example_vals.get(k))
+        src = ".env" if k in in_file else "built-in default"
+        if k not in in_file:
+            missing.append(k)
+        if v is None or v == "":
+            shown = "(blank)"
+        elif k in SECRET_KEYS:
+            shown = v[:4] + "..." if len(v) > 8 else "***"
+        else:
+            shown = v
+        print(f"  {k:22} {shown:40} {src}")
+    if missing:
+        print(f"\n{len(missing)} setting(s) not in .env yet (using the defaults shown). "
+              f"'sudo bash install.sh' writes them into .env so you can see and edit them.")
+
+
 async def check_once():
     plug = Plug()
     rd = read_sensor()
@@ -665,6 +718,11 @@ async def serve():
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if "--show-config" in sys.argv:
+        show_config()
+        validate_config()
+        print("\nConfig is valid.")
+        return
     validate_config()
     if "--check" in sys.argv:
         asyncio.run(check_once())
