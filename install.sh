@@ -5,7 +5,7 @@
 #
 # Safe to re-run: use it again after every `git pull` to update.
 # Touches only: /opt/ruuvi-kasa, /var/lib/ruuvi-kasa, /var/backups/ruuvi-kasa, the 'ruuvi-kasa'
-# system user, the ruuvi-kasa systemd units, and installs the 'age' package if missing.
+# system user, and the ruuvi-kasa systemd units.
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,15 +28,6 @@ if id "$SVC_USER" >/dev/null 2>&1; then
 else
   useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SVC_USER"
   echo "created (no login, no home directory)"
-fi
-
-say "Encryption tool for backups (age)"
-if command -v age >/dev/null; then
-  echo "installed"
-elif command -v apt-get >/dev/null; then
-  apt-get install -y -qq age >/dev/null && echo "installed age"
-else
-  echo "WARNING: install 'age' manually to enable backups"
 fi
 
 say "Python environment in $APP_DIR/venv (isolated from system Python and your existing Ruuvi setup)"
@@ -74,6 +65,13 @@ if blocks:
 else:
     print("exists - all settings present, left unchanged")
 PY
+  # Settings from earlier versions that nothing reads any more: comment them out (values kept).
+  for old in BACKUP_AGE_RECIPIENT BACKUP_KEEP_DAYS; do
+    if grep -qE "^[[:space:]]*$old=" "$APP_DIR/.env"; then
+      sed -i -E "s|^[[:space:]]*($old=.*)|# no longer used: \1|" "$APP_DIR/.env"
+      echo "commented out $old (no longer used; backups now match vbhub's rclone encryption)"
+    fi
+  done
 else
   cp "$APP_DIR/.env.example" "$APP_DIR/.env"
   echo "created from .env.example - you need to fill it in"
@@ -100,7 +98,7 @@ systemctl daemon-reload
 systemctl enable "$SVC_NAME" >/dev/null 2>&1
 echo "installed and enabled (starts on boot)"
 
-say "Nightly encrypted backup"
+say "Daily backup"
 install -d -m 700 /var/backups/ruuvi-kasa
 install -m 644 "$APP_DIR/ruuvi-kasa-backup.service" /etc/systemd/system/ruuvi-kasa-backup.service
 install -m 644 "$APP_DIR/ruuvi-kasa-backup.timer"   /etc/systemd/system/ruuvi-kasa-backup.timer
@@ -115,12 +113,12 @@ else
   die "BACKUP_TIME in .env must be HH:MM (24 h), got '$BTIME'"
 fi
 systemctl daemon-reload
-if grep -qE "^BACKUP_AGE_RECIPIENT='?age1" "$APP_DIR/.env"; then
-  systemctl enable --now ruuvi-kasa-backup.timer >/dev/null 2>&1
-  echo "enabled: daily at $BTIME (+ up to 10 min) -> /var/backups/ruuvi-kasa  (run now: sudo bash $APP_DIR/backup.sh)"
+systemctl enable --now ruuvi-kasa-backup.timer >/dev/null 2>&1
+echo "enabled: daily at $BTIME (+ up to 10 min) -> /var/backups/ruuvi-kasa"
+if grep -qE "^BACKUP_RCLONE_REMOTE='?[^'[:space:]]" "$APP_DIR/.env"; then
+  echo "copies go to Google Drive (BACKUP_RCLONE_REMOTE)"
 else
-  systemctl disable --now ruuvi-kasa-backup.timer >/dev/null 2>&1 || true
-  echo "not enabled yet: set BACKUP_AGE_RECIPIENT in .env (README: Backups), then re-run install.sh"
+  echo "local only for now. For Google Drive, run as pi (no sudo):  bash $APP_DIR/setup-gdrive.sh"
 fi
 
 if grep -qE "^RUUVI_TOKEN='?paste-token-here'?" "$APP_DIR/.env"; then
