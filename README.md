@@ -33,7 +33,7 @@ state, health, recent events, and **Force ON / Force OFF / Auto** buttons that e
 | `/opt/ruuvi-kasa/` | Code (git checkout) + `venv/` | you; read-only to the service |
 | `/opt/ruuvi-kasa/.env` | **All configuration** | you (edit without sudo), service can read, mode 640 |
 | `/var/lib/ruuvi-kasa/` | Saved manual overrides | service account |
-| `/var/backups/ruuvi-kasa/` | Encrypted nightly backups | root, mode 700 |
+| `/var/backups/ruuvi-kasa/` | Daily backups + `last-upload.json` | root, mode 700 |
 | `/etc/systemd/system/ruuvi-kasa.service` | Service unit | root |
 
 It runs as a dedicated `ruuvi-kasa` system account with no login. It has its own Python environment
@@ -133,64 +133,58 @@ set `STATUS_PORT` in `.env`.
 it appends them to `.env` with their defaults and comments, so **every setting is always listed in `.env`**.
 It also updates dependencies and restarts the service.
 
-## Backups (encrypted)
-Every day at `BACKUP_TIME` (default 3:17 AM), `backup.sh` saves an encrypted copy of everything you can't rebuild from git:
-`.env` (all settings and secrets), saved overrides, the systemd units, Cloudflare tunnel config (if any),
-and the exact code commit plus any local code edits.
+## Backups (Google Drive, encrypted, same setup as vbhub)
+- **When:** every day at `BACKUP_TIME` (3:17 AM; vbhub's runs at 3:30, so they don't overlap).
+- **What:** everything you can't rebuild from git: `.env` (all settings and secrets), saved overrides,
+  the systemd units, Cloudflare tunnel config (if any), and the exact code commit plus any local edits.
+- **Where:** `/var/backups/ruuvi-kasa/` on the Pi (root-only; newest 30 kept, `BACKUP_KEEP`) and, once set up,
+  Google Drive, kept forever (`BACKUP_REMOTE_KEEP_DAYS=0`; a number of days prunes instead).
+- **Privacy:** like vbhub, each copy is **encrypted on the Pi before upload** by an rclone *crypt* remote
+  (`ruuvi-kasa-crypt`). Google only sees scrambled files with scrambled names, in a folder called
+  `ruuvi-kasa-backups`. It uses the same Google Drive connection as vbhub (`gdrive`, "drive.file" access:
+  rclone can only see files it created).
 
-It uses [age](https://age-encryption.org) with a **public key**. The Pi can create backups but **cannot
-read them**. Only your private key, kept off the Pi, can decrypt. A copied or leaked backup file is unreadable
-without that key. (The live `.env` on the Pi itself is still unencrypted, protected by file permissions.)
-
-**One-time setup**
-1. Create a key pair. Do this on the Pi, then move the private key off it:
-   ```
-   age-keygen
-   ```
-   It prints two lines:
-   - `# public key: age1...`: goes in `.env`
-   - `AGE-SECRET-KEY-1...`: **save this in your password manager now. Without it, backups can't be restored.**
-     It isn't saved anywhere on the Pi unless you redirect it to a file.
-2. Add the public key to `.env`:
-   ```
-   BACKUP_AGE_RECIPIENT=age1...
-   ```
-3. Enable the timer and run a first backup:
-   ```
-   sudo bash /opt/ruuvi-kasa/install.sh
-   sudo bash /opt/ruuvi-kasa/backup.sh
-   ```
-4. **Test a restore listing** (Restore step 3 below), so you know the key works before you need it.
-
-**Off-Pi copy (Google Drive)**: local backups die with the SD card. The upload uses **your** existing
-rclone setup (the user who owns `/opt/ruuvi-kasa`), so a Google Drive remote that already works for you
-works here too. Only the encrypted file is uploaded, and its size is checked after upload.
+**One-time setup** (as pi, no sudo):
 ```
-rclone listremotes                       # find your Google Drive remote's name, e.g. gdrive:
-# .env:  BACKUP_RCLONE_REMOTE='gdrive:ruuvi-kasa-backups'
+bash /opt/ruuvi-kasa/setup-gdrive.sh
 ```
-Old copies in Google Drive are not deleted automatically (each is a few KB).
+It reuses vbhub's Google Drive connection and asks whether to **use vbhub's encryption password**
+(recommended: one saved password opens both projects' backups). Say no to create a separate password,
+which it shows once for your password manager. It then sets `BACKUP_RCLONE_REMOTE='ruuvi-kasa-crypt:'`
+in `.env`, runs a first backup, and lists what's on Drive. (If Google Drive isn't connected yet, it
+walks you through the same sign-in as vbhub's `setup-gdrive.sh`, including the SSH tunnel.)
 
-**Failures** send an ntfy push (if `NTFY_URL` is set). Local backups older than `BACKUP_KEEP_DAYS` (30) are deleted.
+**Checking on it**
+- `rclone ls ruuvi-kasa-crypt:` lists the copies on Drive, with their real names.
+- `sudo cat /var/backups/ruuvi-kasa/last-upload.json` shows the last attempt and any error.
+- `systemctl list-timers ruuvi-kasa-backup.timer` shows the next run.
+- Run one by hand anytime: `sudo bash /opt/ruuvi-kasa/backup.sh`
+- Failures send an ntfy push (if `NTFY_URL` is set).
 
-**Restore**
-1. On a new Pi: give it GitHub access, clone the repo, and run `install.sh` (steps 2–3 above).
-2. Copy a backup file to the Pi, and put your private key in a file only for the restore:
+**Restoring onto a new Pi**
+1. Set up the Pi and Google Drive as in vbhub's `docs/backups.md` (steps 1–3). Then add ruuvi-kasa's
+   encryption layer, pasting the password (vbhub's, if you chose to share it):
    ```
-   nano /tmp/key.txt          # paste the AGE-SECRET-KEY-1... line
+   read -r -s -p "Encryption password: " P; echo
+   rclone config create ruuvi-kasa-crypt crypt remote=gdrive:ruuvi-kasa-backups filename_encryption=standard password="$P" --obscure >/dev/null; unset P
+   rclone lsf ruuvi-kasa-crypt: | sort | tail -3     # newest backups, readable names
    ```
-3. Look inside without changing anything:
+2. Give the Pi GitHub access, clone, and install (steps 2–3 above).
+3. Fetch the newest backup and look inside (changes nothing):
    ```
-   bash /opt/ruuvi-kasa/restore.sh ruuvi-kasa-pi001-YYYYMMDD-HHMMSS.tar.gz.age /tmp/key.txt
+   B=$(rclone lsf ruuvi-kasa-crypt: | sort | tail -1); rclone copy "ruuvi-kasa-crypt:$B" ~/
+   bash /opt/ruuvi-kasa/restore.sh ~/"$B"
    ```
-4. Restore, then remove the key:
+4. Restore and start:
    ```
-   sudo bash /opt/ruuvi-kasa/restore.sh ruuvi-kasa-pi001-YYYYMMDD-HHMMSS.tar.gz.age /tmp/key.txt --apply
-   shred -u /tmp/key.txt
+   sudo bash /opt/ruuvi-kasa/restore.sh ~/"$B" --apply
    sudo systemctl start ruuvi-kasa
    ```
-   Existing files are kept as `*.pre-restore`. The code is put at the backed-up commit (detached).
-   Run `cd /opt/ruuvi-kasa && git checkout main && git pull && sudo bash install.sh` to move back to the latest code.
+   Existing files are kept as `*.pre-restore`. The code is put at the backed-up commit (detached);
+   `cd /opt/ruuvi-kasa && git checkout main && git pull && sudo bash install.sh` moves to the latest.
+
+**Turning it off:** blank `BACKUP_RCLONE_REMOTE=` in `.env`. Local backups continue. To delete the
+copies, remove the `ruuvi-kasa-backups` folder in Google Drive.
 
 ## 8. Status page on your domain (Cloudflare Tunnel + Access), optional
 The page listens on 127.0.0.1 only. Cloudflare Tunnel publishes it without opening router ports,
@@ -233,11 +227,11 @@ lists each one, its value, and whether it comes from `.env` or a built-in defaul
 | REALERT_HOURS | 6 | Repeat interval for unresolved alerts |
 | STATUS_PORT | 8088 | Status page port (0 disables it) |
 | STATE_FILE | /var/lib/ruuvi-kasa/state.json | Saved manual overrides |
-| BACKUP_AGE_RECIPIENT | blank | age public key; backups are off until set |
 | BACKUP_TIME | 03:17 | Daily backup time, HH:MM (apply with `sudo bash install.sh`) |
-| BACKUP_DIR | /var/backups/ruuvi-kasa | Where encrypted backups are written |
-| BACKUP_KEEP_DAYS | 30 | Local retention |
-| BACKUP_RCLONE_REMOTE | blank | Off-Pi copy via your rclone remote, e.g. `gdrive:ruuvi-kasa-backups` |
+| BACKUP_DIR | /var/backups/ruuvi-kasa | Local backups (root-only) |
+| BACKUP_KEEP | 30 | Local copies kept, newest first (0 = all) |
+| BACKUP_RCLONE_REMOTE | blank | Encrypted Google Drive copy; `setup-gdrive.sh` sets `ruuvi-kasa-crypt:` |
+| BACKUP_REMOTE_KEEP_DAYS | 0 | Days to keep Drive copies (0 = forever) |
 
 ## Appendix: new Ruuvi Cloud token (only if you have no existing one)
 ```
