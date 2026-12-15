@@ -93,8 +93,14 @@ copy /etc/systemd/system/ruuvi-kasa-backup.timer.d etc/systemd/system/ruuvi-kasa
 copy /etc/cloudflared                              etc/cloudflared
 
 # Exact code version + any local edits, so a restore reproduces this install.
-# (Repo is owned by the admin user; safe.directory lets root read it without changing ownership.)
-GIT=(git -c safe.directory="$APP_DIR" -C "$APP_DIR")
+# git runs as the repo's owner (not root) and with GIT_OPTIONAL_LOCKS=0, so it never rewrites
+# .git/index; otherwise a root-owned index would break the owner's `git pull` and `git status`.
+REPO_OWNER=$(stat -c %U "$APP_DIR")
+if [[ "$REPO_OWNER" == root ]]; then
+  GIT=(env GIT_OPTIONAL_LOCKS=0 git -C "$APP_DIR")
+else
+  GIT=(sudo -H -u "$REPO_OWNER" env GIT_OPTIONAL_LOCKS=0 git -C "$APP_DIR")
+fi
 if "${GIT[@]}" rev-parse HEAD >/dev/null 2>&1; then
   "${GIT[@]}" rev-parse HEAD                > "$STAGE/git-commit.txt"
   "${GIT[@]}" remote get-url origin         > "$STAGE/git-remote.txt" 2>/dev/null || true
