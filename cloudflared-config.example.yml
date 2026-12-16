@@ -1,8 +1,0 @@
-# /etc/cloudflared/config.yml  (see README.md step 7)
-tunnel: ruuvi-kasa
-credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
-
-ingress:
-  - hostname: pump.example.com          # <- your subdomain
-    service: http://127.0.0.1:8088
-  - service: http_status:404
