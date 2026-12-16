@@ -46,26 +46,11 @@ Your existing Ruuvi setup and system Python are not touched.
 - If your TP-Link account uses two-factor sign-in, unattended login may fail. Step 5 will show you.
 
 ## 2. Get the code into /opt/ruuvi-kasa
-The repo is private, so the Pi needs GitHub access. If you already `git clone` private repos on
-this Pi, skip to the clone. Otherwise, add a read-only **deploy key** (scoped to this repo only):
-```
-ssh-keygen -t ed25519 -f ~/.ssh/ruuvi-kasa-deploy -N "" -C "pi ruuvi-kasa"
-cat ~/.ssh/ruuvi-kasa-deploy.pub
-```
-On GitHub, open the repo, go to **Settings → Deploy keys → Add deploy key**, paste the key, and leave write access off. Then:
-```
-cat >> ~/.ssh/config <<'EOF'
-Host github-ruuvi-kasa
-  HostName github.com
-  IdentityFile ~/.ssh/ruuvi-kasa-deploy
-EOF
-```
-Clone into /opt, owned by you so updates don't need sudo:
+The repo is public, so no GitHub key is needed. Clone into /opt, owned by you so updates don't need sudo:
 ```
 sudo mkdir -p /opt/ruuvi-kasa
 sudo chown "$USER": /opt/ruuvi-kasa
-git clone git@github-ruuvi-kasa:gspeier/ruuvi-kasa.git /opt/ruuvi-kasa
-# (or, if you already have GitHub access: git clone git@github.com:gspeier/ruuvi-kasa.git /opt/ruuvi-kasa)
+git clone https://github.com/gspeier/ruuvi-kasa.git /opt/ruuvi-kasa
 ```
 
 ## 3. Install
@@ -169,7 +154,7 @@ walks you through the same sign-in as vbhub's `setup-gdrive.sh`, including the S
    rclone config create ruuvi-kasa-crypt crypt remote=gdrive:ruuvi-kasa-backups filename_encryption=standard password="$P" --obscure >/dev/null; unset P
    rclone lsf ruuvi-kasa-crypt: | sort | tail -3     # newest backups, readable names
    ```
-2. Give the Pi GitHub access, clone, and install (steps 2–3 above).
+2. Clone and install (steps 2–3 above).
 3. Fetch the newest backup and look inside (changes nothing):
    ```
    B=$(rclone lsf ruuvi-kasa-crypt: | sort | tail -1); rclone copy "ruuvi-kasa-crypt:$B" ~/
@@ -186,26 +171,50 @@ walks you through the same sign-in as vbhub's `setup-gdrive.sh`, including the S
 **Turning it off:** blank `BACKUP_RCLONE_REMOTE=` in `.env`. Local backups continue. To delete the
 copies, remove the `ruuvi-kasa-backups` folder in Google Drive.
 
-## 8. Status page on your domain (Cloudflare Tunnel + Access), optional
-The page listens on 127.0.0.1 only. Cloudflare Tunnel publishes it without opening router ports,
-and Cloudflare Access adds an email login. **Don't publish it without Access: it has heat-tape on/off buttons.**
-```
-# 64-bit Pi OS (use cloudflared-linux-arm.deb for 32-bit)
-curl -L -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64.deb
-sudo dpkg -i /tmp/cloudflared.deb
+## 8. Status page on your domain (Cloudflare), optional
+This uses the same Cloudflare setup as vbhub: no new tunnel and no new software. You add one
+route to vbhub's existing tunnel and one Access app in front of it. Don't run any
+`cloudflared tunnel login/create` commands on this Pi: they would set up a second, conflicting tunnel.
 
-cloudflared tunnel login                         # opens a URL: pick your domain
-cloudflared tunnel create ruuvi-kasa             # prints the tunnel UUID
-cloudflared tunnel route dns ruuvi-kasa pump.YOURDOMAIN.com
+The page has heat-tape on/off buttons, so it's locked twice: Cloudflare Access asks for an emailed
+code, and ruuvi-kasa itself checks Cloudflare's signature on every request (like vbhub). Until
+`CF_TEAM_DOMAIN` and `CF_AUD` are set, it refuses everything that comes through the tunnel, so it's
+never exposed in between.
 
-sudo mkdir -p /etc/cloudflared
-sudo cp ~/.cloudflared/<UUID>.json /etc/cloudflared/
-sudo cp /opt/ruuvi-kasa/cloudflared-config.example.yml /etc/cloudflared/config.yml
-sudo nano /etc/cloudflared/config.yml            # set UUID path and hostname
-sudo cloudflared service install
-```
-Then in the Cloudflare dashboard go to **Zero Trust → Access → Applications → Add → Self-hosted**: domain `pump.YOURDOMAIN.com`,
-policy **Allow** → Emails → your address, login method One-time PIN. Override events record who pressed the button.
+All of this is at **https://one.dash.cloudflare.com** (Cloudflare renames menus; if a label doesn't
+match, look one level up or down).
+
+1. **Route.** Networks → Connectors → Cloudflare Tunnels (older: Networks → Tunnels) → open
+   **vbhub** → **Routes** → **Add route** → **Published application**:
+   subdomain `pump`, your domain, Service URL `http://localhost:8088`.
+   Opening `https://pump.YOURDOMAIN` now shows *not set up for Cloudflare Access yet*. That's expected.
+2. **Access app.** Access controls → Applications → Create new application → **Self-hosted and
+   private** → Add public hostname `pump` + your domain, port blank.
+   - Policy: name `Owner`, action **Allow**, Include → **Emails** → your address only.
+   - Login methods: turn off "Accept all available identity providers", tick **One-time PIN** only,
+     turn on **Instant authentication**.
+   - Session duration: 1 month (or shorter if you like).
+   - Save, reopen it, copy the **Application Audience (AUD) Tag**. It's a different tag from vbhub's.
+3. **Tell ruuvi-kasa.** `sudo nano /opt/ruuvi-kasa/.env`:
+   ```
+   CF_TEAM_DOMAIN=<team>.cloudflareaccess.com   # same value as VBHUB_CF_TEAM_DOMAIN
+   CF_AUD=<the AUD tag from step 2>
+   CF_ALLOWED_EMAILS=you@example.com            # optional second check
+   ```
+   then `sudo systemctl restart ruuvi-kasa`.
+4. **Test.** Phone with Wi-Fi off → `https://pump.YOURDOMAIN` → email code → status page.
+   Override buttons record your email in the event log.
+
+| Page says | Fix |
+|---|---|
+| not set up for Cloudflare Access yet | Set `CF_TEAM_DOMAIN` and `CF_AUD`, restart |
+| sign in through Cloudflare Access | The Access app doesn't cover this hostname |
+| token rejected: Audience doesn't match | `CF_AUD` is wrong (or is vbhub's). Copy it from the *pump* app |
+| token rejected: Invalid issuer | `CF_TEAM_DOMAIN` is wrong; copy `VBHUB_CF_TEAM_DOMAIN` from `/opt/vbhub/.env` |
+| ... isn't in CF_ALLOWED_EMAILS | Add that address, or leave the setting blank |
+
+The tunnel's token and settings are already in vbhub's nightly backup; ruuvi-kasa's backup has the
+`CF_*` values in `.env`.
 
 ## Settings reference (all in `.env`)
 Every setting lives in `/opt/ruuvi-kasa/.env`; nothing is configured anywhere else. `--show-config`
@@ -232,6 +241,9 @@ lists each one, its value, and whether it comes from `.env` or a built-in defaul
 | BACKUP_KEEP | 30 | Local copies kept, newest first (0 = all) |
 | BACKUP_RCLONE_REMOTE | blank | Encrypted Google Drive copy; `setup-gdrive.sh` sets `ruuvi-kasa-crypt:` |
 | BACKUP_REMOTE_KEEP_DAYS | 0 | Days to keep Drive copies (0 = forever) |
+| CF_TEAM_DOMAIN / CF_AUD | blank | Cloudflare Access check for the status page (step 8) |
+| CF_ALLOWED_EMAILS | blank | Optional extra email allow-list on top of Access |
+| STATUS_ALLOWED_HOSTS | blank | Extra host names for local access (e.g. a Tailscale name) |
 
 ## Appendix: new Ruuvi Cloud token (only if you have no existing one)
 ```

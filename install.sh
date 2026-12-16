@@ -34,7 +34,7 @@ say "Python environment in $APP_DIR/venv (isolated from system Python and your e
 [[ -x "$APP_DIR/venv/bin/python" ]] || python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install --quiet --upgrade pip
 "$APP_DIR/venv/bin/pip" install --quiet -r "$APP_DIR/requirements.txt"
-"$APP_DIR/venv/bin/python" -c "import requests, aiohttp, ruuvitag_sensor, tplinkcloud" \
+"$APP_DIR/venv/bin/python" -c "import requests, aiohttp, ruuvitag_sensor, tplinkcloud, jwt" \
   || die "dependency import failed"
 echo "dependencies OK"
 

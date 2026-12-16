@@ -2,3 +2,4 @@ requests
 aiohttp
 ruuvitag-sensor
 tplink-cloud-api==5.2.2  # pinned: ruuvi_kasa.py uses its per-cloud internals
+PyJWT[crypto]>=2.8

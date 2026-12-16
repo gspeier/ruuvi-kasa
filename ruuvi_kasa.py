@@ -33,8 +33,14 @@ import sys
 import time
 from datetime import datetime
 
+import ipaddress
+import socket
+
+import aiohttp
+import jwt
 import requests
 from aiohttp import web
+from jwt.algorithms import RSAAlgorithm
 from ruuvitag_sensor.data_formats import DataFormats
 from ruuvitag_sensor.decoder import get_decoder
 from tplinkcloud import TPLinkDeviceManager
@@ -110,6 +116,13 @@ REALERT_HOURS   = env("REALERT_HOURS", "6", float)    # repeat an unresolved ale
 
 STATUS_PORT     = env("STATUS_PORT", "8088", int)     # 0 disables the status page
 STATUS_BIND     = env("STATUS_BIND", "127.0.0.1")
+# Extra host names allowed for local (non-Cloudflare) requests, comma-separated (e.g. a Tailscale name)
+STATUS_ALLOWED_HOSTS = {h.strip().lower() for h in env("STATUS_ALLOWED_HOSTS", "").split(",") if h.strip()}
+# Cloudflare Access (same model as vbhub): requests arriving through the tunnel must carry a valid
+# Access token for this application, or they are refused.
+CF_TEAM_DOMAIN  = env("CF_TEAM_DOMAIN", "").removeprefix("https://").rstrip("/")
+CF_AUD          = env("CF_AUD", "")
+CF_ALLOWED_EMAILS = {e.strip().lower() for e in env("CF_ALLOWED_EMAILS", "").split(",") if e.strip()}
 STATE_FILE      = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                env("STATE_FILE", "/var/lib/ruuvi-kasa/state.json"))  # relative = next to script
 MAX_OVERRIDE_H  = env("MAX_OVERRIDE_HOURS", "72", float)
@@ -415,6 +428,10 @@ def validate_config():
         problems.append("ALERT_CLEAR_MARGIN_F must be 0 or more")
     if STALE_MINUTES * 60 <= POLL_SECONDS:
         problems.append("STALE_MINUTES must be longer than POLL_SECONDS")
+    if bool(CF_TEAM_DOMAIN) != bool(CF_AUD):
+        problems.append("Set both CF_TEAM_DOMAIN and CF_AUD (or neither)")
+    if CF_TEAM_DOMAIN and not CF_TEAM_DOMAIN.endswith(".cloudflareaccess.com"):
+        problems.append("CF_TEAM_DOMAIN must look like <team>.cloudflareaccess.com")
     if problems:
         sys.exit("Config errors:\n  - " + "\n  - ".join(problems))
 
@@ -598,6 +615,102 @@ load();setInterval(load,30000);
 </script></body></html>"""
 
 
+class AccessDenied(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+class CloudflareAccess:
+    """Verifies Cloudflare Access tokens (Cf-Access-Jwt-Assertion), as vbhub does: signed by the
+    team's published keys, issued by the team, for this application's AUD tag, not expired."""
+
+    def __init__(self, team_domain: str, aud: str):
+        self.team, self.aud = team_domain, aud
+        self._keys = {}
+        self._fetched = 0.0
+        self.min_refetch = 60.0  # unknown key IDs can't force more than one download a minute
+
+    async def _fetch_keys(self):
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"https://{self.team}/cdn-cgi/access/certs",
+                                timeout=aiohttp.ClientTimeout(total=10)) as r:
+                r.raise_for_status()
+                data = await r.json()
+        self._keys = {k["kid"]: RSAAlgorithm.from_jwk(json.dumps(k)) for k in data.get("keys", [])}
+        self._fetched = time.time()
+
+    async def verify(self, token: str) -> dict:
+        try:
+            kid = jwt.get_unverified_header(token).get("kid")
+        except jwt.PyJWTError:
+            raise AccessDenied(401, "malformed Cloudflare token") from None
+        stale = time.time() - self._fetched > 3600
+        unknown = kid not in self._keys and time.time() - self._fetched > self.min_refetch
+        if not self._keys or stale or unknown:
+            try:
+                await self._fetch_keys()   # keys rotate: refresh hourly, or (throttled) on an unknown key
+            except Exception as e:
+                if not self._keys:
+                    raise AccessDenied(503, f"can't fetch Cloudflare's signing keys: {e}") from None
+        key = self._keys.get(kid)
+        if key is None:
+            raise AccessDenied(401, "Cloudflare token signed with an unknown key")
+        try:
+            return jwt.decode(token, key=key, algorithms=["RS256"], audience=self.aud,
+                              issuer=f"https://{self.team}", leeway=30)
+        except jwt.PyJWTError as e:
+            raise AccessDenied(401, f"Cloudflare token rejected: {e}") from None
+
+
+def host_allowed(host_header: str) -> bool:
+    """Defends against DNS rebinding: local requests must name the Pi by IP, localhost,
+    its hostname (or .local), or a host listed in STATUS_ALLOWED_HOSTS."""
+    host = host_header.strip().lower()
+    if host.startswith("["):                       # [IPv6]:port
+        host = host[1:host.find("]")] if "]" in host else host
+    elif host.count(":") == 1:
+        host = host.split(":")[0]
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    me = socket.gethostname().lower()
+    return host in {"localhost", me, f"{me}.local"} | STATUS_ALLOWED_HOSTS
+
+
+def make_access_guard(cf):
+    @web.middleware
+    async def guard(request, handler):
+        h = request.headers
+        token = h.get("Cf-Access-Jwt-Assertion")
+        try:
+            if token or h.get("Cf-Ray") or h.get("Cf-Connecting-Ip"):   # arrived through Cloudflare
+                if cf is None:
+                    raise AccessDenied(503, "not set up for Cloudflare Access yet (CF_TEAM_DOMAIN, CF_AUD in .env)")
+                if not token:
+                    raise AccessDenied(401, "sign in through Cloudflare Access")
+                claims = await cf.verify(token)
+                email = str(claims.get("email") or "").lower()
+                if not email:
+                    raise AccessDenied(403, "service tokens aren't accepted here")
+                if CF_ALLOWED_EMAILS and email not in CF_ALLOWED_EMAILS:
+                    raise AccessDenied(403, f"{email} isn't in CF_ALLOWED_EMAILS")
+                request["who"] = email
+            else:
+                if not host_allowed(h.get("Host", "")):
+                    raise AccessDenied(403, "unrecognized host name; add it to STATUS_ALLOWED_HOSTS if it's yours")
+                request["who"] = "local"
+        except AccessDenied as e:
+            log.warning("Status page refused %s %s: %s", request.method, request.path, e.message)
+            return web.json_response({"error": e.message}, status=e.status)
+        return await handler(request)
+    return guard
+
+
 def make_app(st: State, wake: asyncio.Event):
     async def index(_):
         return web.Response(text=PAGE, content_type="text/html")
@@ -618,7 +731,7 @@ def make_app(st: State, wake: asyncio.Event):
             return web.json_response({"error": "bad request"}, status=400)
         if mode not in ("auto", "on", "off") or not 0 < hours <= MAX_OVERRIDE_H:
             return web.json_response({"error": f"mode auto|on|off, hours 0-{MAX_OVERRIDE_H}"}, status=400)
-        who = req.headers.get("Cf-Access-Authenticated-User-Email", "local")
+        who = req.get("who", "local")   # verified email when via Cloudflare
         if mode == "auto":
             st.override = {"mode": "auto", "until": None}
             st.event(f"Override cleared by {who}")
@@ -629,7 +742,8 @@ def make_app(st: State, wake: asyncio.Event):
         wake.set()  # act now instead of waiting for the next poll
         return web.json_response({"ok": True, "override": st.override})
 
-    app = web.Application()
+    cf = CloudflareAccess(CF_TEAM_DOMAIN, CF_AUD) if CF_TEAM_DOMAIN and CF_AUD else None
+    app = web.Application(middlewares=[make_access_guard(cf)])
     app.add_routes([web.get("/", index), web.get("/api/status", status),
                     web.get("/healthz", health), web.post("/api/override", override)])
     return app
